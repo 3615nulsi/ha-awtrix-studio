@@ -1179,7 +1179,9 @@ class AwtrixStudioPanel extends HTMLElement {
         icon_entity_id: d.icon_entity_id || "",
         icon_states: { ...(d.icon_states || {}) },
         icon_steps: (d.icon_steps || []).map((step) => ({ min: String(step.min), icon: step.icon || "" })),
-        layout: d.layout || (kind === "notification" && this._layoutsAvailable() ? "line" : ""),
+        // A new notification gets a layout only on a clock known to be large
+        // enough: one chosen before the size is told may not fit.
+        layout: d.layout || (kind === "notification" && this._layoutsAvailable() && this._snapshot?.display?.known ? "line" : ""),
         value_font: d.value_font || VALUE_FONTS[0],
         text_font: d.text_font || TEXT_FONTS[0],
         progress: d.progress ?? false,
@@ -1491,18 +1493,33 @@ class AwtrixStudioPanel extends HTMLElement {
 
   /** One, two or title + value: only where the clock can draw layouts. */
   _notificationLayoutField() {
-    if (!this._layoutsAvailable()) return null;
     const f = this._form;
+    // Shown while a layout is set, even on a small screen, so that it can be
+    // taken off.
+    if (!this._layoutsAvailable() && !f.layout) return null;
     const select = h("select", { id: "f-layout", onChange: (e) => this._setNotificationLayout(e.target.value) },
-      ...NOTIFICATION_LAYOUTS.map((v) => h("option", { value: v }, this.t(`nlayout_${v}`))));
-    select.value = f.layout || "line";
-    return this._field("layout", this.t("notification_layout"), select, this.t(`nlayout_${f.layout || "line"}_help`), true);
+      ...["", ...NOTIFICATION_LAYOUTS].map((v) => h("option", { value: v }, this.t(`nlayout_${v || "none"}`))));
+    select.value = f.layout || "";
+    return this._field("layout", this.t("notification_layout"), select, this.t(`nlayout_${f.layout || "none"}_help`) + this._layoutNote(), true);
+  }
+
+  /** Why the chosen layout may not be what the clock shows. */
+  _layoutNote() {
+    if (this._screenTooSmall() && this._form.layout) return ` ${this.t("layout_too_small")}`;
+    return this._snapshot?.display?.known === false ? ` ${this.t("layout_waiting")}` : "";
+  }
+
+  /** True if the clock said its screen is too low for a layout (a TC001). */
+  _screenTooSmall() {
+    const display = this._snapshot?.display;
+    return Boolean(display && display.known !== false && (display.height || 0) < 16);
   }
 
   _setNotificationLayout(value) {
     const f = this._form;
     this._syncSegment();
-    const count = value === "line" ? 1 : 2;
+    // Without a layout, as with one line, a notification has one line.
+    const count = value === "" || value === "line" ? 1 : 2;
     while (f.segments.length < count) f.segments.push(this._segmentForm({}));
     f.segments.splice(count);
     // A title is 7 pixels high: only the small fonts fit.
@@ -2264,8 +2281,7 @@ class AwtrixStudioPanel extends HTMLElement {
     const select = h("select", { id: "f-layout", onChange: (e) => this._setLayout(e.target.value, select) },
       ...["", ...LAYOUTS].map((v) => h("option", { value: v }, this.t(`layout_${v || "line"}`))));
     select.value = f.layout;
-    const waiting = this._snapshot?.display?.known === false ? ` ${this.t("layout_waiting")}` : "";
-    return this._field("layout", this.t("layout"), select, this.t(`layout_${f.layout || "line"}_help`) + waiting, true);
+    return this._field("layout", this.t("layout"), select, this.t(`layout_${f.layout || "line"}_help`) + this._layoutNote(), true);
   }
 
   /** The fonts of a layout: the value's, and the title's or the lines'. */

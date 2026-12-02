@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timedelta
 import logging
 from typing import Any
@@ -43,11 +43,12 @@ from .drivers import DisplayInfo, FirmwareDriver, LoopState, Screen
 from .icons import IconStore
 from .live_app import AppConfig, LiveApp, PublishCallback
 from .loop import clean_order, desired_loop
-from .notifications import NotificationRule, config_from_data
+from .notifications import NotificationConfig, NotificationRule, config_from_data
 from .templates import (
     InvalidSimpleOptionsError,
     build_app_template,
     build_indicator_template,
+    fit_to_screen,
     icon_mode,
     icon_names,
 )
@@ -73,9 +74,14 @@ REPUBLISH_DELAY = 1.0
 _LOGGER = logging.getLogger(__name__)
 
 
-def subentry_template(subentry: ConfigSubentry, firmware: str) -> str:
-    """Return the template of an app or indicator, generating it in simple mode."""
-    data = subentry.data
+def subentry_template(
+    subentry: ConfigSubentry, firmware: str, small: bool = False
+) -> str:
+    """Return the template of an app or indicator, generating it in simple mode.
+
+    `small`: the clock said its screen is too low for a layout.
+    """
+    data = fit_to_screen(subentry.data, small)
     if data.get(CONF_MODE) != MODE_SIMPLE:
         return data[CONF_TEMPLATE]
     try:
@@ -94,13 +100,18 @@ def subentry_topic(driver: FirmwareDriver, subentry: ConfigSubentry) -> str:
     return driver.app_topic(subentry.data[CONF_APP_NAME])
 
 
-def app_config_from_subentry(subentry: ConfigSubentry, firmware: str) -> AppConfig:
-    """Build the engine configuration of an app or indicator."""
-    data = subentry.data
+def app_config_from_subentry(
+    subentry: ConfigSubentry, firmware: str, small: bool = False
+) -> AppConfig:
+    """Build the engine configuration of an app or indicator.
+
+    `small`: the clock said its screen is too low for a layout.
+    """
+    data = fit_to_screen(subentry.data, small)
     if subentry.subentry_type == SUBENTRY_TYPE_INDICATOR:
         return AppConfig(
             name=f"indicator{data[CONF_INDICATOR]}",
-            template=subentry_template(subentry, firmware),
+            template=subentry_template(subentry, firmware, small),
             page_interval=DEFAULT_PAGE_INTERVAL,
             cycle_only_on_screen=True,
             hide_when_empty=True,
@@ -110,7 +121,7 @@ def app_config_from_subentry(subentry: ConfigSubentry, firmware: str) -> AppConf
     simple = data.get(CONF_MODE) == MODE_SIMPLE
     return AppConfig(
         name=data[CONF_APP_NAME],
-        template=subentry_template(subentry, firmware),
+        template=subentry_template(subentry, firmware, small),
         page_interval=float(data.get(CONF_PAGE_INTERVAL, DEFAULT_PAGE_INTERVAL)),
         cycle_only_on_screen=bool(
             data.get(CONF_CYCLE_ONLY_ON_SCREEN, DEFAULT_CYCLE_ONLY_ON_SCREEN)
@@ -158,6 +169,9 @@ class ClockManager:
         self._test_timers: dict[str, CALLBACK_TYPE] = {}
         # What each app was built from, to tell an order change from an edit.
         self._sources: dict[str, tuple[str, dict[str, Any]]] = {}
+        # The subentries of the apps, indicators and notifications, to build
+        # them again when the clock tells a screen too small for a layout.
+        self._subentries: dict[str, ConfigSubentry] = {}
         self._app_topics: set[str] = set()
         self._shown_topics: set[str] = set()
         self._order: list[str] = []
@@ -269,9 +283,10 @@ class ClockManager:
         rule = NotificationRule(
             self.hass,
             self.driver,
-            config_from_data(subentry.data),
+            self._notification_config(subentry.data),
             self._notification_publisher(subentry.subentry_id),
         )
+        self._subentries[subentry.subentry_id] = subentry
         rule.async_add_listener(self._notify)
         self.notifications[subentry.subentry_id] = rule
         self._notification_sources[subentry.subentry_id] = dict(subentry.data)
@@ -339,18 +354,22 @@ class ClockManager:
             self._shown_topics.discard(app.topic)
             self._too_large.pop(app.topic, None)
             self._sources.pop(subentry_id, None)
+            self._subentries.pop(subentry_id, None)
         for subentry_id, subentry in wanted.items():
             source = (subentry.subentry_type, dict(subentry.data))
             if subentry_id not in self.apps:
                 self.add_app(subentry)
                 added.append(subentry_id)
             elif self._sources[subentry_id] != source:
-                config = app_config_from_subentry(subentry, self.driver.firmware)
+                config = app_config_from_subentry(
+                    subentry, self.driver.firmware, self.display.small
+                )
                 app = self.apps[subentry_id]
                 if config.name != app.name:
                     raise ValueError("the name of an app cannot change")
                 await app.async_update_config(config)
                 self._sources[subentry_id] = source
+            self._subentries[subentry_id] = subentry
 
         wanted_notifications = {
             sub.subentry_id: sub
@@ -364,6 +383,7 @@ class ClockManager:
             await rule.async_remove_from_clock()
             await rule.async_shutdown()
             self._notification_sources.pop(subentry_id, None)
+            self._subentries.pop(subentry_id, None)
         for subentry_id, subentry in wanted_notifications.items():
             data = dict(subentry.data)
             if subentry_id not in self.notifications:
@@ -373,9 +393,31 @@ class ClockManager:
                 rule = self.notifications[subentry_id]
                 if data[CONF_NOTIFICATION_NAME] != rule.name:
                     raise ValueError("the name of a notification cannot change")
-                await rule.async_update_config(config_from_data(data))
+                await rule.async_update_config(self._notification_config(data))
                 self._notification_sources[subentry_id] = data
+            self._subentries[subentry_id] = subentry
         return added
+
+    def _notification_config(self, data: Mapping[str, Any]) -> NotificationConfig:
+        """Read a stored notification, as this clock's screen can show it."""
+        return config_from_data(fit_to_screen(data, self.display.small))
+
+    async def _async_refit(self) -> None:
+        """Build again what has a layout, now that the screen size changed.
+
+        A layout chosen before the clock told its size is sent as plain text
+        on a screen too low for it, and as a layout again on a larger one.
+        """
+        small = self.display.small
+        for subentry_id, subentry in list(self._subentries.items()):
+            if not subentry.data.get(CONF_LAYOUT):
+                continue
+            if (app := self.apps.get(subentry_id)) is not None:
+                await app.async_update_config(
+                    app_config_from_subentry(subentry, self.driver.firmware, small)
+                )
+            elif (rule := self.notifications.get(subentry_id)) is not None:
+                await rule.async_update_config(self._notification_config(subentry.data))
 
     @callback
     def add_app(self, subentry: ConfigSubentry) -> LiveApp:
@@ -383,7 +425,9 @@ class ClockManager:
         app = LiveApp(
             self.hass,
             self.driver,
-            app_config_from_subentry(subentry, self.driver.firmware),
+            app_config_from_subentry(
+                subentry, self.driver.firmware, self.display.small
+            ),
             self._publish,
             topic=subentry_topic(self.driver, subentry),
             prepare=self._async_prepare_icons,
@@ -391,6 +435,7 @@ class ClockManager:
         app.async_set_on_screen(app.name == self._current_app)
         app.async_add_listener(self._notify)
         self.apps[subentry.subentry_id] = app
+        self._subentries[subentry.subentry_id] = subentry
         self._sources[subentry.subentry_id] = (
             subentry.subentry_type,
             dict(subentry.data),
@@ -783,9 +828,12 @@ class ClockManager:
             self._capabilities = capabilities
             changed = True
         if size is not None and size != self._display_size:
+            small = self.display.small
             self._display_size = size
             self._display_cache["size"] = size
             changed = True
+            if self.display.small != small:
+                self.hass.async_create_task(self._async_refit())
         if changed:
             self._notify()
 
