@@ -14,7 +14,7 @@ from collections.abc import Mapping, Sequence
 import json
 import math
 import re
-from typing import Any
+from typing import Any, Final
 
 from .const import (
     APP_COLOR_MODES,
@@ -255,6 +255,22 @@ def app_segments(options: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     """The entities of a simple app: its own first, then the next segments."""
     extra = options.get(CONF_SEGMENTS) or []
     return [options, *(s for s in extra if isinstance(s, Mapping))]
+
+
+LAYOUT_OPTION_KEYS: Final = (CONF_LAYOUT, CONF_VALUE_FONT, CONF_TEXT_FONT)
+
+
+def fit_to_screen(options: Mapping[str, Any], small: bool) -> Mapping[str, Any]:
+    """Drop the layout of a simple app or notification on a screen too small
+    for it.
+
+    Layouts are drawn for a 16-pixel-high screen (a TC002). One may have been
+    chosen before the clock told its size; on a 32 x 8 clock it is sent as
+    plain text instead, where the clock can show it.
+    """
+    if not small or not options.get(CONF_LAYOUT):
+        return options
+    return {k: v for k, v in options.items() if k not in LAYOUT_OPTION_KEYS}
 
 
 def build_app_template(

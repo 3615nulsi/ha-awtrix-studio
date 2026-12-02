@@ -67,6 +67,7 @@ from .templates import (
     InvalidSimpleOptionsError,
     build_app_template,
     build_indicator_template,
+    fit_to_screen,
 )
 from .transfer import (
     ACTION_ADD,
@@ -211,7 +212,15 @@ def _snapshot(entry: ConfigEntry, manager: ClockManager | None) -> dict[str, Any
     }
 
 
+def _small_screen(entry: ConfigEntry) -> bool:
+    """True if the clock said its screen is too low for a layout."""
+    manager = _manager(entry)
+    return manager is not None and manager.display.small
+
+
 def _build_template(entry: ConfigEntry, kind: str, data: dict[str, Any]) -> str:
+    # What the clock would get: no layout on a screen too low for one.
+    data = dict(fit_to_screen(data, _small_screen(entry)))
     if kind == SUBENTRY_TYPE_NOTIFICATION:
         return notification_template(config_from_data(data))
     if data[CONF_MODE] != MODE_SIMPLE:
@@ -596,7 +605,10 @@ async def ws_notification_test(
         )
         return
     rule = NotificationRule(
-        hass, manager.driver, config_from_data(data), manager.async_publish_raw
+        hass,
+        manager.driver,
+        config_from_data(fit_to_screen(data, manager.display.small)),
+        manager.async_publish_raw,
     )
     if (error := await rule.async_test()) is not None:
         connection.send_result(

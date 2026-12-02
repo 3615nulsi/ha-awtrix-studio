@@ -64,6 +64,11 @@ class DisplayInfo:
     # AWTRIX 3 defaults, a guess, and not what the clock said.
     known: bool = False
 
+    @property
+    def small(self) -> bool:
+        """True if the clock said its screen is too low for a layout."""
+        return self.known and self.height < 16
+
 
 @dataclass(frozen=True, slots=True)
 class LoopState:
